@@ -286,6 +286,9 @@ object PrivilegedBridge {
     }
 
     fun setReplaceStockPreferred(replace: Boolean) {
+        // Avoid a synchronous helper binder round-trip on every hardware key press when the
+        // watchdog preference has not changed.
+        if (replaceStockPreferred == replace) return
         replaceStockPreferred = replace
         syncWatchdogStateToHelper()
     }

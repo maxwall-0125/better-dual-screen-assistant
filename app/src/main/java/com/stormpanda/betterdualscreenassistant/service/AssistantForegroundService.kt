@@ -284,6 +284,7 @@ class AssistantForegroundService : Service() {
                 Intent.ACTION_SCREEN_ON -> {
                     PrivilegedBridge.setDeviceInteractive(true)
                     overlayManager.onDeviceScreenInteractiveChanged(true)
+                    overlayManager.prewarmAssistantOverlay(delayMs = 1800L)
                     repository.flushPendingWakeRefreshes()
                     repository.resyncFloatingIconGestureGuard()
                     repository.requestOsThemeIntegrityCheck()
@@ -293,6 +294,7 @@ class AssistantForegroundService : Service() {
                 Intent.ACTION_USER_PRESENT -> {
                     repository.handleUserPresentImePinMode()
                     overlayManager.onDeviceScreenInteractiveChanged(true)
+                    overlayManager.prewarmAssistantOverlay(delayMs = 1200L)
                     repository.flushPendingWakeRefreshes()
                     repository.resyncFloatingIconGestureGuard()
                     repository.requestOsThemeIntegrityCheck()
@@ -432,6 +434,10 @@ class AssistantForegroundService : Service() {
             PrivilegedBridge.isHelperConnected.first { it }
             withContext(Dispatchers.IO) {
                 repository.reconcileImePinModeOnStartup()
+            }
+            delay(1500L)
+            if (isDeviceInteractive()) {
+                overlayManager.prewarmAssistantOverlay()
             }
         }
         serviceScope.launch {

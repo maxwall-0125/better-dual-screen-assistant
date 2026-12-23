@@ -18,12 +18,14 @@ import android.hardware.display.DisplayManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
+import android.view.ViewTreeObserver
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
@@ -168,6 +170,7 @@ class ScreenOverlayManager(
          */
         const val PRIVILEGED_OVERLAY_WINDOW_TYPE = PrivilegedBridge.PRIVILEGED_OVERLAY_WINDOW_TYPE
         private const val FADE_DURATION_MS = 200L
+        private const val OVERLAY_CACHE_IDLE_TIMEOUT_MS = 10 * 60 * 1000L
         /**
          * Minimal non-zero `dimAmount` (~1/255, visually imperceptible) paired with
          * `FLAG_DIM_BEHIND` whenever `FLAG_BLUR_BEHIND` is active so Android 15/16's
@@ -241,6 +244,21 @@ class ScreenOverlayManager(
     private var exitingAssistantView: ComposeView? = null
     private var exitingAssistantLifecycle: OverlayLifecycleOwner? = null
     private var exitingBlurAnimator: ValueAnimator? = null
+    private var cachedAssistantView: ComposeView? = null
+    private var cachedAssistantLifecycle: OverlayLifecycleOwner? = null
+    private var cachedAssistantLayoutParams: WindowManager.LayoutParams? = null
+    private var cachedAssistantDisplayId: Int = -1
+    private var cachedAssistantWidth: Int = -1
+    private var cachedAssistantHeight: Int = -1
+    private var cachedAssistantLocaleTags: String = ""
+    private var cachedAssistantNightMode: Int = -1
+    private var prewarmGeneration: Int = 0
+    private val overlaySessionState = MutableStateFlow(0)
+    private val releaseCachedAssistantRunnable = Runnable {
+        if (!isAssistantShowing && exitingAssistantView == null) {
+            destroyCachedAssistantOverlay(trimMemory = true)
+        }
+    }
     @Volatile
     var isAssistantShowing: Boolean = false
         private set
@@ -275,10 +293,17 @@ class ScreenOverlayManager(
     internal var trimHwuiMemoryOverride: ((Int) -> Unit)? = null
 
     internal fun trimUiMemory(level: Int = ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
-        if (!isAssistantShowing || level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            if (!isAssistantShowing) {
+                destroyCachedAssistantOverlay(trimMemory = false)
+                trimHwuiMemory(level)
+            }
             PluginIconLoader.clearCache()
+            return
         }
-        if (!isAssistantShowing) {
+        // Keep the parked overlay composition warm across UI_HIDDEN so reopening stays instant.
+        if (!isAssistantShowing && cachedAssistantView == null) {
+            PluginIconLoader.clearCache()
             trimHwuiMemory(level)
         }
     }
@@ -296,15 +321,32 @@ class ScreenOverlayManager(
         }
     }
 
+    
     fun toggleAssistantOverlay() {
-        mainHandler.post {
+        val action = Runnable {
             if (isAssistantShowing) {
                 hideAssistantOverlay()
             } else {
                 showAssistantOverlay()
             }
         }
+        runOnMain(action)
     }
+
+    private fun runOnMain(action: Runnable) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            action.run()
+        } else {
+            mainHandler.post(action)
+        }
+    }
+
+    private fun currentLocaleTags(): String =
+        context.resources.configuration.locales.toLanguageTags()
+
+    private fun currentNightMode(): Int =
+        context.resources.configuration.uiMode and
+            android.content.res.Configuration.UI_MODE_NIGHT_MASK
 
     /**
      * Recreates the assistant overlay view when the app locale changes while the overlay is open
@@ -316,7 +358,12 @@ class ScreenOverlayManager(
             displayContextCache.clear()
             windowManagerCache.clear()
             cachedLocaleTags = ""
-            if (!isAssistantShowing) return@post
+            prewarmGeneration++
+            if (!isAssistantShowing) {
+                destroyCachedAssistantOverlay()
+                prewarmAssistantOverlay(delayMs = 800L)
+                return@post
+            }
             val currentTab = activeTabState.value
             hideAssistantOverlay(immediate = true)
             showAssistantOverlay(
@@ -325,6 +372,238 @@ class ScreenOverlayManager(
                 animateEnter = false
             )
         }
+    }
+
+    private fun clearCachedAssistantFields() {
+        mainHandler.removeCallbacks(releaseCachedAssistantRunnable)
+        cachedAssistantView = null
+        cachedAssistantLifecycle = null
+        cachedAssistantLayoutParams = null
+        cachedAssistantDisplayId = -1
+        cachedAssistantWidth = -1
+        cachedAssistantHeight = -1
+        cachedAssistantLocaleTags = ""
+        cachedAssistantNightMode = -1
+    }
+
+    private fun destroyCachedAssistantOverlay(trimMemory: Boolean = false) {
+        val view = cachedAssistantView
+        val lifecycle = cachedAssistantLifecycle
+        val displayId = cachedAssistantDisplayId
+        clearCachedAssistantFields()
+        if (view != null) {
+            if (assistantView === view) {
+                assistantBlurAnimator?.cancel()
+                assistantBlurAnimator = null
+                assistantView = null
+                assistantLifecycle = null
+                assistantLayoutParams = null
+                isAssistantShowing = false
+            }
+            try {
+                view.animate().cancel()
+            } catch (_: Throwable) {
+            }
+            if (view.parent != null) {
+                try {
+                    getWindowManagerForDisplay(displayId.takeIf { it >= 0 } ?: bottomDisplayId)
+                        ?.removeViewImmediate(view)
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        if (lifecycle != null) {
+            try {
+                lifecycle.onPause()
+            } catch (_: Throwable) {
+            }
+            try {
+                lifecycle.onDestroy()
+            } catch (_: Throwable) {
+            }
+        }
+        if (trimMemory) {
+            PluginIconLoader.clearCache()
+            if (!isAssistantShowing) trimHwuiMemory(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN)
+        }
+    }
+
+    private fun scheduleCachedAssistantRelease() {
+        mainHandler.removeCallbacks(releaseCachedAssistantRunnable)
+        if (OVERLAY_CACHE_IDLE_TIMEOUT_MS > 0L) {
+            mainHandler.postDelayed(releaseCachedAssistantRunnable, OVERLAY_CACHE_IDLE_TIMEOUT_MS)
+        }
+    }
+
+    private fun storeCachedAssistantOverlay(
+        view: ComposeView,
+        lifecycle: OverlayLifecycleOwner,
+        lp: WindowManager.LayoutParams,
+        displayId: Int,
+        realSize: Point
+    ) {
+        cachedAssistantView = view
+        cachedAssistantLifecycle = lifecycle
+        cachedAssistantLayoutParams = lp
+        cachedAssistantDisplayId = displayId
+        cachedAssistantWidth = realSize.x
+        cachedAssistantHeight = realSize.y
+        cachedAssistantLocaleTags = currentLocaleTags()
+        cachedAssistantNightMode = currentNightMode()
+    }
+
+    private fun canReuseCachedAssistantOverlay(displayId: Int, width: Int, height: Int): Boolean {
+        val view = cachedAssistantView ?: return false
+        val lifecycle = cachedAssistantLifecycle ?: return false
+        val lp = cachedAssistantLayoutParams ?: return false
+        if (view.parent == null) return false
+        if (displayId != cachedAssistantDisplayId ||
+            width != cachedAssistantWidth ||
+            height != cachedAssistantHeight ||
+            lp.width != width ||
+            lp.height != height
+        ) {
+            return false
+        }
+        if (currentLocaleTags() != cachedAssistantLocaleTags) return false
+        if (currentNightMode() != cachedAssistantNightMode) return false
+        if (lifecycle.lifecycle.currentState == Lifecycle.State.DESTROYED) return false
+        return true
+    }
+
+    private fun createAssistantOverlayView(
+        displayContext: Context,
+        lifecycleOwner: OverlayLifecycleOwner
+    ): ComposeView {
+        return ComposeView(displayContext).apply {
+            isFocusable = true
+            isFocusableInTouchMode = true
+            setOnKeyListener { _, keyCode, event ->
+                if ((keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_BUTTON_B) &&
+                    event.action == KeyEvent.ACTION_UP
+                ) {
+                    hideAssistantOverlay()
+                    true
+                } else {
+                    false
+                }
+            }
+            setViewTreeLifecycleOwner(lifecycleOwner)
+            setViewTreeViewModelStoreOwner(lifecycleOwner)
+            setViewTreeSavedStateRegistryOwner(lifecycleOwner)
+            setContent {
+                AssistantOverlayScreen(
+                    repository = repository,
+                    telemetryMonitor = telemetryMonitor,
+                    activeTabFlow = activeTabState.asStateFlow(),
+                    overlaySessionFlow = overlaySessionState.asStateFlow(),
+                    onSelectTab = { tab -> activeTabState.value = tab.coerceIn(0, 1) },
+                    onOpenRecentsRequest = {
+                        hideAssistantOverlay()
+                        overviewProxyClient.toggleRecentAppsOnBottomScreen()
+                    },
+                    onCleanMemoryRequest = {
+                        performCleanMemoryWithToast()
+                    },
+                    onClearAllTasksRequest = {
+                        performClearAllTasksWithToast()
+                    },
+                    onSwapScreensRequest = {
+                        performSwapScreensWithToast()
+                    },
+                    onToggleTouchLockRequest = {
+                        performToggleTouchLockWithToast()
+                    },
+                    onCaptureScreenshotRequest = { targetMode ->
+                        performScreenshotWithToast(targetMode)
+                    },
+                    onStartScreenRecordingRequest = { targetMode ->
+                        performStartScreenRecording(targetMode)
+                    },
+                    onStopScreenRecordingRequest = {
+                        performStopScreenRecordingWithToast()
+                    },
+                    onOpenScreenCastRequest = {
+                        openCastSettingsOnTopScreen()
+                    },
+                    onDisconnectScreenCastRequest = {
+                        performDisconnectScreenCastWithToast()
+                    },
+                    onOpenClusterTuneRequest = {
+                        openClusterTuneProfilePickerOnTopScreen()
+                    },
+                    onOpenEditRequest = {
+                        openMainActivityOnTopScreen()
+                    },
+                    onDismissOverlayRequest = {
+                        hideAssistantOverlay()
+                    }
+                )
+            }
+        }
+    }
+
+    /**
+     * Builds and attaches an invisible, non-interactive overlay view ahead of time so the first
+     * double-press of the physical button does not pay full Compose composition + layout cost.
+     */
+    fun prewarmAssistantOverlay(delayMs: Long = 0L) {
+        val generation = ++prewarmGeneration
+        if (delayMs > 0L) {
+            mainHandler.postDelayed({
+                if (prewarmGeneration == generation) prewarmAssistantOverlay()
+            }, delayMs)
+            return
+        }
+        val action = Runnable {
+            if (prewarmGeneration != generation) return@Runnable
+            if (isAssistantShowing || cachedAssistantView != null || exitingAssistantView != null) return@Runnable
+            if (!PServerClient.isReplaceStockPreferred(context)) return@Runnable
+            if (!Settings.canDrawOverlays(context)) return@Runnable
+            val currentProfile = profile
+            val targetDisplayId = currentProfile.bottomDisplayId
+            val wm = getWindowManagerForDisplay(targetDisplayId) ?: return@Runnable
+            val displayContext = getDisplayContext(targetDisplayId)
+            val realSize = getDisplayRealSize(
+                targetDisplayId,
+                fallbackWidth = currentProfile.bottomFallbackWidth,
+                fallbackHeight = currentProfile.bottomFallbackHeight
+            )
+            val lifecycleOwner = OverlayLifecycleOwner().apply {
+                onCreate()
+                onResume()
+            }
+            val view = createAssistantOverlayView(displayContext, lifecycleOwner).apply {
+                visibility = View.INVISIBLE
+                alpha = 0f
+                translationY = realSize.y * 0.90f
+            }
+            val lp = createAssistantOverlayLayoutParams(
+                width = realSize.x,
+                height = realSize.y,
+                useLocalFocusMode = currentProfile.useLocalFocusMode,
+                blurBehindRadiusPx = 0,
+                keepBlurLayerAttachedWhenZero = false
+            ).apply {
+                alpha = 0f
+                flags = flags or
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            }
+            try {
+                addOverlayViewWithPrivilegeFallback(wm, view, lp)
+                storeCachedAssistantOverlay(view, lifecycleOwner, lp, targetDisplayId, realSize)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed to prewarm assistant overlay", t)
+                try {
+                    if (view.parent != null) wm.removeViewImmediate(view)
+                } catch (_: Throwable) {
+                }
+                lifecycleOwner.onPause()
+                lifecycleOwner.onDestroy()
+            }
+        }
+        runOnMain(action)
     }
 
     private fun cleanupExitingAssistant(trimWhenIdle: Boolean = true) {
@@ -343,9 +622,66 @@ class ScreenOverlayManager(
         }
         oldLifecycle?.onPause()
         oldLifecycle?.onDestroy()
+        if (oldView != null && cachedAssistantView === oldView) {
+            clearCachedAssistantFields()
+        }
         if (trimWhenIdle && oldView != null && !isAssistantShowing) {
             trimUiMemory(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN)
         }
+    }
+
+    private fun parkCachedAssistantOverlay(
+        view: ComposeView,
+        lifecycle: OverlayLifecycleOwner,
+        lp: WindowManager.LayoutParams
+    ) {
+        try {
+            view.animate().cancel()
+            view.visibility = View.INVISIBLE
+            view.alpha = 0f
+            lp.alpha = 0f
+            applyAssistantBlurLayoutParams(
+                lp = lp,
+                blurBehindRadiusPx = 0,
+                keepBlurLayerAttachedWhenZero = false
+            )
+            lp.flags = lp.flags or
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            val wm = getWindowManagerForDisplay(
+                cachedAssistantDisplayId.takeIf { it >= 0 } ?: bottomDisplayId
+            )
+            if (wm == null || view.parent == null) {
+                throw IllegalStateException("Assistant overlay window is detached")
+            }
+            wm.updateViewLayout(view, lp)
+            cachedAssistantLayoutParams = lp
+            lifecycle.onPause()
+            scheduleCachedAssistantRelease()
+        } catch (t: Throwable) {
+            Log.w(TAG, "Failed to park assistant overlay for reuse", t)
+            destroyCachedAssistantOverlay(trimMemory = true)
+        }
+    }
+
+    private fun runAfterFirstOverlayDraw(
+        view: ComposeView,
+        onDrawn: () -> Unit
+    ) {
+        view.viewTreeObserver.addOnDrawListener(object : ViewTreeObserver.OnDrawListener {
+            private var fired = false
+            override fun onDraw() {
+                if (fired) return
+                fired = true
+                view.post {
+                    try {
+                        view.viewTreeObserver.removeOnDrawListener(this)
+                    } catch (_: Throwable) {
+                    }
+                    onDrawn()
+                }
+            }
+        })
     }
 
     fun showAssistantOverlay(
@@ -353,7 +689,8 @@ class ScreenOverlayManager(
         preserveQuickTogglePage: Boolean = false,
         animateEnter: Boolean = true
     ) {
-        mainHandler.post {
+        prewarmGeneration++
+        val action = Runnable {
             if (initialTab != null) {
                 activeTabState.value = initialTab.coerceIn(0, 1)
             } else if (!isAssistantShowing && !repository.rememberLastTab.value) {
@@ -362,102 +699,22 @@ class ScreenOverlayManager(
             if (!isAssistantShowing && !preserveQuickTogglePage && !repository.rememberLastQuickTogglePage.value) {
                 repository.setLastQuickTogglePage(0)
             }
-            if (isAssistantShowing) return@post
+            if (isAssistantShowing) return@Runnable
             cleanupExitingAssistant(trimWhenIdle = false)
             PrivilegedBridge.warmJavaWorkerAsync(context)
 
-            repository.refreshAll()
             if (repository.dualScreenDisplayMode.value == 0 && repository.touchLockEnabled.value) {
                 // Temporarily allow bottom-screen touch while the Assistant Overlay is open
                 PrivilegedBridge.setSystemProperty("sys.temp.disabled.touch", "0,0")
             }
             val currentProfile = profile
             val targetDisplayId = currentProfile.bottomDisplayId
-            val wm = getWindowManagerForDisplay(targetDisplayId) ?: return@post
-            val displayContext = getDisplayContext(targetDisplayId)
+            val wm = getWindowManagerForDisplay(targetDisplayId) ?: return@Runnable
             val realSize = getDisplayRealSize(
                 targetDisplayId,
                 fallbackWidth = currentProfile.bottomFallbackWidth,
                 fallbackHeight = currentProfile.bottomFallbackHeight
             )
-
-            val lifecycleOwner = OverlayLifecycleOwner().apply {
-                onCreate()
-                onResume()
-            }
-            val composeView = ComposeView(displayContext).apply {
-                isFocusable = true
-                isFocusableInTouchMode = true
-                setOnKeyListener { _, keyCode, event ->
-                    if ((keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_BUTTON_B) &&
-                        event.action == KeyEvent.ACTION_UP
-                    ) {
-                        hideAssistantOverlay()
-                        true
-                    } else {
-                        false
-                    }
-                }
-                setViewTreeLifecycleOwner(lifecycleOwner)
-                setViewTreeViewModelStoreOwner(lifecycleOwner)
-                setViewTreeSavedStateRegistryOwner(lifecycleOwner)
-                // Start at 90%p Y offset & 0 alpha to match pop_win_enter_anim.xml
-                if (animateEnter) {
-                    translationY = realSize.y * 0.90f
-                    alpha = 0f
-                } else {
-                    translationY = 0f
-                    alpha = 1f
-                }
-                setContent {
-                    AssistantOverlayScreen(
-                        repository = repository,
-                        telemetryMonitor = telemetryMonitor,
-                        activeTabFlow = activeTabState.asStateFlow(),
-                        onSelectTab = { tab -> activeTabState.value = tab.coerceIn(0, 1) },
-                        onOpenRecentsRequest = {
-                            hideAssistantOverlay()
-                            overviewProxyClient.toggleRecentAppsOnBottomScreen()
-                        },
-                        onCleanMemoryRequest = {
-                            performCleanMemoryWithToast()
-                        },
-                        onClearAllTasksRequest = {
-                            performClearAllTasksWithToast()
-                        },
-                        onSwapScreensRequest = {
-                            performSwapScreensWithToast()
-                        },
-                        onToggleTouchLockRequest = {
-                            performToggleTouchLockWithToast()
-                        },
-                        onCaptureScreenshotRequest = { targetMode ->
-                            performScreenshotWithToast(targetMode)
-                        },
-                        onStartScreenRecordingRequest = { targetMode ->
-                            performStartScreenRecording(targetMode)
-                        },
-                        onStopScreenRecordingRequest = {
-                            performStopScreenRecordingWithToast()
-                        },
-                        onOpenScreenCastRequest = {
-                            openCastSettingsOnTopScreen()
-                        },
-                        onDisconnectScreenCastRequest = {
-                            performDisconnectScreenCastWithToast()
-                        },
-                        onOpenClusterTuneRequest = {
-                            openClusterTuneProfilePickerOnTopScreen()
-                        },
-                        onOpenEditRequest = {
-                            openMainActivityOnTopScreen()
-                        },
-                        onDismissOverlayRequest = {
-                            hideAssistantOverlay()
-                        }
-                    )
-                }
-            }
 
             // Replicate TccServices.u(): exact pixel dimensions of bottom display (Display 4 on AYN Thor,
             // Display 2 on Retroid Pocket Duo), Gravity.CENTER, FLAG_FULLSCREEN, SOFT_INPUT_ADJUST_NOTHING,
@@ -471,19 +728,94 @@ class ScreenOverlayManager(
                 heightPx = realSize.y
             )
             val shouldAnimateBlurIn = animateEnter && targetBlurPx > 0
-            val lp = createAssistantOverlayLayoutParams(
-                width = realSize.x,
-                height = realSize.y,
-                useLocalFocusMode = currentProfile.useLocalFocusMode,
-                blurBehindRadiusPx = if (shouldAnimateBlurIn) 0 else targetBlurPx,
-                keepBlurLayerAttachedWhenZero = shouldAnimateBlurIn
-            )
+            overlaySessionState.value = overlaySessionState.value + 1
+
+            val composeView: ComposeView
+            val lifecycleOwner: OverlayLifecycleOwner
+            val lp: WindowManager.LayoutParams
+
+            if (canReuseCachedAssistantOverlay(targetDisplayId, realSize.x, realSize.y)) {
+                composeView = cachedAssistantView!!
+                lifecycleOwner = cachedAssistantLifecycle!!
+                lp = cachedAssistantLayoutParams!!
+                try {
+                    composeView.animate().cancel()
+                    lifecycleOwner.onResume()
+                    lp.alpha = 1f
+                    lp.flags = lp.flags and
+                        (WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE).inv()
+                    applyAssistantBlurLayoutParams(
+                        lp = lp,
+                        blurBehindRadiusPx = if (shouldAnimateBlurIn) 0 else targetBlurPx,
+                        keepBlurLayerAttachedWhenZero = shouldAnimateBlurIn
+                    )
+                    composeView.visibility = View.INVISIBLE
+                    if (animateEnter) {
+                        // Start at 90%p Y offset & 0 alpha to match pop_win_enter_anim.xml
+                        composeView.translationY = realSize.y * 0.90f
+                        composeView.alpha = 0f
+                    } else {
+                        composeView.translationY = 0f
+                        composeView.alpha = 1f
+                    }
+                    wm.updateViewLayout(composeView, lp)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Failed to reuse cached assistant overlay; rebuilding", t)
+                    destroyCachedAssistantOverlay()
+                    showAssistantOverlay(initialTab, preserveQuickTogglePage, animateEnter)
+                    return@Runnable
+                }
+            } else {
+                destroyCachedAssistantOverlay()
+                val displayContext = getDisplayContext(targetDisplayId)
+                lifecycleOwner = OverlayLifecycleOwner().apply {
+                    onCreate()
+                    onResume()
+                }
+                composeView = createAssistantOverlayView(displayContext, lifecycleOwner).apply {
+                    if (animateEnter) {
+                        // Start at 90%p Y offset & 0 alpha to match pop_win_enter_anim.xml
+                        translationY = realSize.y * 0.90f
+                        alpha = 0f
+                    } else {
+                        translationY = 0f
+                        alpha = 1f
+                    }
+                }
+                lp = createAssistantOverlayLayoutParams(
+                    width = realSize.x,
+                    height = realSize.y,
+                    useLocalFocusMode = currentProfile.useLocalFocusMode,
+                    blurBehindRadiusPx = if (shouldAnimateBlurIn) 0 else targetBlurPx,
+                    keepBlurLayerAttachedWhenZero = shouldAnimateBlurIn
+                )
+                try {
+                    if (!Settings.canDrawOverlays(context)) {
+                        PServerClient.ensurePermissionsGranted(context)
+                    }
+                    addOverlayViewWithPrivilegeFallback(wm, composeView, lp)
+                    storeCachedAssistantOverlay(
+                        view = composeView,
+                        lifecycle = lifecycleOwner,
+                        lp = lp,
+                        displayId = targetDisplayId,
+                        realSize = realSize
+                    )
+                } catch (t: Throwable) {
+                    Log.e(TAG, "Failed to add assistant overlay on display $targetDisplayId", t)
+                    try {
+                        if (composeView.parent != null) wm.removeViewImmediate(composeView)
+                    } catch (_: Throwable) {
+                    }
+                    lifecycleOwner.onPause()
+                    lifecycleOwner.onDestroy()
+                    return@Runnable
+                }
+            }
 
             try {
-                if (!android.provider.Settings.canDrawOverlays(context)) {
-                    PServerClient.ensurePermissionsGranted(context)
-                }
-                addOverlayViewWithPrivilegeFallback(wm, composeView, lp)
+                composeView.visibility = View.VISIBLE
                 composeView.requestFocus()
                 if (animateEnter) {
                     composeView.animate()
@@ -498,6 +830,9 @@ class ScreenOverlayManager(
                 assistantLifecycle = lifecycleOwner
                 assistantLayoutParams = lp
                 isAssistantShowing = true
+                if (activeTabState.value == 1) {
+                    telemetryMonitor.start()
+                }
                 if (shouldAnimateBlurIn) {
                     val animator = ValueAnimator.ofInt(0, targetBlurPx).apply {
                         duration = FADE_DURATION_MS
@@ -531,6 +866,13 @@ class ScreenOverlayManager(
                     assistantBlurAnimator = animator
                     animator.start()
                 }
+                // Defer the heavier repository readback until after the first frame is drawn so the
+                // panel becomes visible immediately instead of waiting for all Settings/privileged reads.
+                runAfterFirstOverlayDraw(composeView) {
+                    if (isAssistantShowing && assistantView === composeView) {
+                        repository.refreshAll()
+                    }
+                }
                 PrivilegedBridge.setFpsTrackingActive(true)
                 val pluginRegistry = PluginRegistry.getInstance(context)
                 pluginRegistry.setOverlayShowing(true)
@@ -545,11 +887,19 @@ class ScreenOverlayManager(
                     syncedAccentArgb = repository.syncedMegingiardAccentArgb.value
                 ).isDark
                 pluginRegistry.dispatchRefreshAllEnabledTiles(currentProfile, isDark)
+                scheduleCachedAssistantRelease()
             } catch (t: Throwable) {
-                Log.e(TAG, "Failed to add assistant overlay on display $targetDisplayId", t)
-                lifecycleOwner.onDestroy()
+                Log.e(TAG, "Failed to show assistant overlay on display $targetDisplayId", t)
+                if (assistantView === composeView) {
+                    assistantView = null
+                    assistantLifecycle = null
+                    assistantLayoutParams = null
+                    isAssistantShowing = false
+                }
+                destroyCachedAssistantOverlay(trimMemory = true)
             }
         }
+        runOnMain(action)
     }
 
     fun hideAssistantOverlay(immediate: Boolean = false) {
@@ -572,14 +922,18 @@ class ScreenOverlayManager(
             repository.reapplyTouchDisableForCurrentMode()
 
             if (immediate) {
-                try {
-                    view.animate().cancel()
-                    getWindowManagerForDisplay(bottomDisplayId)?.removeViewImmediate(view)
-                } catch (_: Throwable) {
+                if (cachedAssistantView === view) {
+                    destroyCachedAssistantOverlay(trimMemory = true)
+                } else {
+                    try {
+                        view.animate().cancel()
+                        getWindowManagerForDisplay(bottomDisplayId)?.removeViewImmediate(view)
+                    } catch (_: Throwable) {
+                    }
+                    lifecycle?.onPause()
+                    lifecycle?.onDestroy()
+                    trimUiMemory(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN)
                 }
-                lifecycle?.onPause()
-                lifecycle?.onDestroy()
-                trimUiMemory(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN)
                 return@Runnable
             }
 
@@ -632,6 +986,13 @@ class ScreenOverlayManager(
                 }
             }
 
+            val cacheable = cachedAssistantView === view && lp != null && lifecycle != null
+            if (cacheable) {
+                try {
+                    lifecycle?.onPause()
+                } catch (_: Throwable) {
+                }
+            }
             val slideOutDistance =
                 (view.height.takeIf { it > 0 } ?: profile.bottomFallbackHeight) * 0.90f
             view.animate()
@@ -642,7 +1003,27 @@ class ScreenOverlayManager(
                 .setInterpolator(AccelerateInterpolator())
                 .withEndAction {
                     if (exitingAssistantView === view) {
-                        cleanupExitingAssistant()
+                        exitingAssistantView = null
+                        exitingAssistantLifecycle = null
+                        exitingBlurAnimator?.cancel()
+                        exitingBlurAnimator = null
+                        if (cacheable && !isAssistantShowing &&
+                            cachedAssistantView === view && view.parent != null
+                        ) {
+                            parkCachedAssistantOverlay(view, lifecycle!!, lp!!)
+                        } else {
+                            try {
+                                view.animate().cancel()
+                                getWindowManagerForDisplay(bottomDisplayId)?.removeViewImmediate(view)
+                            } catch (_: Throwable) {
+                            }
+                            lifecycle?.onDestroy()
+                            if (cachedAssistantView === view) {
+                                destroyCachedAssistantOverlay(trimMemory = true)
+                            } else {
+                                trimUiMemory(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN)
+                            }
+                        }
                     } else {
                         try {
                             getWindowManagerForDisplay(bottomDisplayId)?.removeViewImmediate(view)
@@ -650,6 +1031,9 @@ class ScreenOverlayManager(
                         }
                         lifecycle?.onPause()
                         lifecycle?.onDestroy()
+                        if (cachedAssistantView === view) {
+                            clearCachedAssistantFields()
+                        }
                     }
                 }
                 .start()
