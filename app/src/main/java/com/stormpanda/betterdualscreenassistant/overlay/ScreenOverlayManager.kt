@@ -18,7 +18,6 @@ import android.hardware.display.DisplayManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import android.util.TypedValue
@@ -60,6 +59,7 @@ import com.stormpanda.betterdualscreenassistant.ui.overlay.AssistantOverlayScree
 import com.stormpanda.betterdualscreenassistant.ui.theme.AppThemeOption
 import com.stormpanda.betterdualscreenassistant.ui.theme.computeOverlayNormalizedDensity
 import com.stormpanda.betterdualscreenassistant.ui.theme.resolveTccPalette
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlin.math.roundToInt
@@ -253,7 +253,7 @@ class ScreenOverlayManager(
     private var cachedAssistantLocaleTags: String = ""
     private var cachedAssistantNightMode: Int = -1
     private var prewarmGeneration: Int = 0
-    private val overlaySessionState = MutableStateFlow(0)
+    private val overlayResetEvents = MutableSharedFlow<Unit>(replay = 1, extraBufferCapacity = 1)
     private val releaseCachedAssistantRunnable = Runnable {
         if (!isAssistantShowing && exitingAssistantView == null) {
             destroyCachedAssistantOverlay(trimMemory = true)
@@ -496,7 +496,7 @@ class ScreenOverlayManager(
                     repository = repository,
                     telemetryMonitor = telemetryMonitor,
                     activeTabFlow = activeTabState.asStateFlow(),
-                    overlaySessionFlow = overlaySessionState.asStateFlow(),
+                    overlayResetFlow = overlayResetEvents,
                     onSelectTab = { tab -> activeTabState.value = tab.coerceIn(0, 1) },
                     onOpenRecentsRequest = {
                         hideAssistantOverlay()
@@ -574,7 +574,8 @@ class ScreenOverlayManager(
                 onResume()
             }
             val view = createAssistantOverlayView(displayContext, lifecycleOwner).apply {
-                visibility = View.INVISIBLE
+                // Keep the view VISIBLE so its measured/laid-out tree and surface stay warm;
+                // window alpha=0 plus non-interactive window flags keep it fully hidden.
                 alpha = 0f
                 translationY = realSize.y * 0.90f
             }
@@ -585,10 +586,13 @@ class ScreenOverlayManager(
                 blurBehindRadiusPx = 0,
                 keepBlurLayerAttachedWhenZero = false
             ).apply {
-                alpha = 0f
                 flags = flags or
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                // Window alpha must stay 0 while parked: a fully transparent overlay lets touches
+                // pass through to apps underneath (an alpha=1 NOT_TOUCHABLE overlay is treated as
+                // an opaque untrusted overlay and blocks touches on Android 12+).
+                alpha = 0f
             }
             try {
                 addOverlayViewWithPrivilegeFallback(wm, view, lp)
@@ -637,7 +641,6 @@ class ScreenOverlayManager(
     ) {
         try {
             view.animate().cancel()
-            view.visibility = View.INVISIBLE
             view.alpha = 0f
             lp.alpha = 0f
             applyAssistantBlurLayoutParams(
@@ -701,12 +704,7 @@ class ScreenOverlayManager(
             }
             if (isAssistantShowing) return@Runnable
             cleanupExitingAssistant(trimWhenIdle = false)
-            PrivilegedBridge.warmJavaWorkerAsync(context)
 
-            if (repository.dualScreenDisplayMode.value == 0 && repository.touchLockEnabled.value) {
-                // Temporarily allow bottom-screen touch while the Assistant Overlay is open
-                PrivilegedBridge.setSystemProperty("sys.temp.disabled.touch", "0,0")
-            }
             val currentProfile = profile
             val targetDisplayId = currentProfile.bottomDisplayId
             val wm = getWindowManagerForDisplay(targetDisplayId) ?: return@Runnable
@@ -728,7 +726,7 @@ class ScreenOverlayManager(
                 heightPx = realSize.y
             )
             val shouldAnimateBlurIn = animateEnter && targetBlurPx > 0
-            overlaySessionState.value = overlaySessionState.value + 1
+            overlayResetEvents.tryEmit(Unit)
 
             val composeView: ComposeView
             val lifecycleOwner: OverlayLifecycleOwner
@@ -741,16 +739,15 @@ class ScreenOverlayManager(
                 try {
                     composeView.animate().cancel()
                     lifecycleOwner.onResume()
+                    val hiddenFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
                     lp.alpha = 1f
-                    lp.flags = lp.flags and
-                        (WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE).inv()
+                    lp.flags = lp.flags and hiddenFlags.inv()
                     applyAssistantBlurLayoutParams(
                         lp = lp,
                         blurBehindRadiusPx = if (shouldAnimateBlurIn) 0 else targetBlurPx,
                         keepBlurLayerAttachedWhenZero = shouldAnimateBlurIn
                     )
-                    composeView.visibility = View.INVISIBLE
                     if (animateEnter) {
                         // Start at 90%p Y offset & 0 alpha to match pop_win_enter_anim.xml
                         composeView.translationY = realSize.y * 0.90f
@@ -759,6 +756,8 @@ class ScreenOverlayManager(
                         composeView.translationY = 0f
                         composeView.alpha = 1f
                     }
+                    // One relayout restores window alpha + focus/touchability; the view itself is
+                    // already VISIBLE and composed, so the next frame shows the panel.
                     wm.updateViewLayout(composeView, lp)
                 } catch (t: Throwable) {
                     Log.w(TAG, "Failed to reuse cached assistant overlay; rebuilding", t)
@@ -803,7 +802,7 @@ class ScreenOverlayManager(
                         realSize = realSize
                     )
                 } catch (t: Throwable) {
-                    Log.e(TAG, "Failed to add assistant overlay on display $targetDisplayId", t)
+                    Log.e(TAG, "Failed to show assistant overlay on display $targetDisplayId", t)
                     try {
                         if (composeView.parent != null) wm.removeViewImmediate(composeView)
                     } catch (_: Throwable) {
@@ -813,80 +812,55 @@ class ScreenOverlayManager(
                     return@Runnable
                 }
             }
-
             try {
-                composeView.visibility = View.VISIBLE
-                composeView.requestFocus()
                 if (animateEnter) {
                     composeView.animate()
-                        .withLayer()
                         .translationY(0f)
                         .alpha(1f)
                         .setDuration(FADE_DURATION_MS)
                         .setInterpolator(DecelerateInterpolator())
                         .start()
+                } else {
+                    composeView.translationY = 0f
+                    composeView.alpha = 1f
                 }
                 assistantView = composeView
                 assistantLifecycle = lifecycleOwner
                 assistantLayoutParams = lp
                 isAssistantShowing = true
-                if (activeTabState.value == 1) {
-                    telemetryMonitor.start()
-                }
-                if (shouldAnimateBlurIn) {
-                    val animator = ValueAnimator.ofInt(0, targetBlurPx).apply {
-                        duration = FADE_DURATION_MS
-                        interpolator = DecelerateInterpolator()
-                        addUpdateListener { anim ->
-                            if (assistantView !== composeView || assistantLayoutParams !== lp) {
-                                return@addUpdateListener
-                            }
-                            val animatedPx = anim.animatedValue as Int
-                            if (applyAssistantBlurLayoutParams(
-                                    lp = lp,
-                                    blurBehindRadiusPx = animatedPx,
-                                    keepBlurLayerAttachedWhenZero = true
-                                )
-                            ) {
-                                try {
-                                    wm.updateViewLayout(composeView, lp)
-                                } catch (t: Throwable) {
-                                    Log.w(TAG, "Failed to animate assistant overlay blur in", t)
-                                }
-                            }
-                        }
-                        addListener(object : AnimatorListenerAdapter() {
-                            override fun onAnimationEnd(animation: Animator) {
-                                if (assistantBlurAnimator === animation) {
-                                    assistantBlurAnimator = null
-                                }
-                            }
-                        })
-                    }
-                    assistantBlurAnimator = animator
-                    animator.start()
-                }
-                // Defer the heavier repository readback until after the first frame is drawn so the
-                // panel becomes visible immediately instead of waiting for all Settings/privileged reads.
-                runAfterFirstOverlayDraw(composeView) {
-                    if (isAssistantShowing && assistantView === composeView) {
-                        repository.refreshAll()
-                    }
-                }
-                PrivilegedBridge.setFpsTrackingActive(true)
                 val pluginRegistry = PluginRegistry.getInstance(context)
                 pluginRegistry.setOverlayShowing(true)
-                val systemNight = (context.resources.configuration.uiMode and
-                    android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
-                    android.content.res.Configuration.UI_MODE_NIGHT_YES
-                val isDark = resolveTccPalette(
-                    option = AppThemeOption.fromId(repository.themeMode.value),
-                    systemDark = systemNight,
-                    customAccentArgb = repository.customAccentArgb.value,
-                    syncedOption = repository.syncedMegingiardOption.value,
-                    syncedAccentArgb = repository.syncedMegingiardAccentArgb.value
-                ).isDark
-                pluginRegistry.dispatchRefreshAllEnabledTiles(currentProfile, isDark)
+
+                // Everything that is not needed to paint the first frame runs after the first
+                // draw, so opening latency is reduced to layout + one frame.
+                runAfterFirstOverlayDraw(composeView) {
+                    if (!isAssistantShowing || assistantView !== composeView) return@runAfterFirstOverlayDraw
+                    composeView.requestFocus()
+                    if (shouldAnimateBlurIn) {
+                        startAssistantBlurInAnimation(composeView, lp, wm, targetBlurPx)
+                    }
+                    if (activeTabState.value == 1) {
+                        telemetryMonitor.start()
+                    }
+                    PrivilegedBridge.warmJavaWorkerAsync(context)
+                    if (repository.dualScreenDisplayMode.value == 0 && repository.touchLockEnabled.value) {
+                        // Temporarily allow bottom-screen touch while the Assistant Overlay is open
+                        PrivilegedBridge.setSystemProperty("sys.temp.disabled.touch", "0,0")
+                    }
+                    repository.refreshAll()
+                    PrivilegedBridge.setFpsTrackingActive(true)
+                    val systemNight = (context.resources.configuration.uiMode and
+                        android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+                        android.content.res.Configuration.UI_MODE_NIGHT_YES
+                    val isDark = resolveTccPalette(
+                        option = AppThemeOption.fromId(repository.themeMode.value),
+                        systemDark = systemNight,
+                        customAccentArgb = repository.customAccentArgb.value,
+                        syncedOption = repository.syncedMegingiardOption.value,
+                        syncedAccentArgb = repository.syncedMegingiardAccentArgb.value
+                    ).isDark
+                    pluginRegistry.dispatchRefreshAllEnabledTiles(currentProfile, isDark)
+                }
                 scheduleCachedAssistantRelease()
             } catch (t: Throwable) {
                 Log.e(TAG, "Failed to show assistant overlay on display $targetDisplayId", t)
@@ -900,6 +874,45 @@ class ScreenOverlayManager(
             }
         }
         runOnMain(action)
+    }
+
+    private fun startAssistantBlurInAnimation(
+        composeView: ComposeView,
+        lp: WindowManager.LayoutParams,
+        wm: WindowManager,
+        targetBlurPx: Int
+    ) {
+        val animator = ValueAnimator.ofInt(0, targetBlurPx).apply {
+            duration = FADE_DURATION_MS
+            interpolator = DecelerateInterpolator()
+            addUpdateListener { anim ->
+                if (assistantView !== composeView || assistantLayoutParams !== lp) {
+                    return@addUpdateListener
+                }
+                val animatedPx = anim.animatedValue as Int
+                if (applyAssistantBlurLayoutParams(
+                        lp = lp,
+                        blurBehindRadiusPx = animatedPx,
+                        keepBlurLayerAttachedWhenZero = true
+                    )
+                ) {
+                    try {
+                        wm.updateViewLayout(composeView, lp)
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "Failed to animate assistant overlay blur in", t)
+                    }
+                }
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    if (assistantBlurAnimator === animation) {
+                        assistantBlurAnimator = null
+                    }
+                }
+            })
+        }
+        assistantBlurAnimator = animator
+        animator.start()
     }
 
     fun hideAssistantOverlay(immediate: Boolean = false) {
@@ -996,7 +1009,6 @@ class ScreenOverlayManager(
             val slideOutDistance =
                 (view.height.takeIf { it > 0 } ?: profile.bottomFallbackHeight) * 0.90f
             view.animate()
-                .withLayer()
                 .translationY(slideOutDistance)
                 .alpha(0f)
                 .setDuration(FADE_DURATION_MS)

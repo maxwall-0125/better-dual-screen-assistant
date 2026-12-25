@@ -87,6 +87,7 @@ import com.stormpanda.betterdualscreenassistant.ui.theme.retroidContentOnAccent
 import com.stormpanda.betterdualscreenassistant.ui.theme.tccTextStyle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -142,7 +143,7 @@ fun AssistantOverlayScreen(
     repository: SystemSettingsRepository,
     telemetryMonitor: TelemetryMonitor,
     activeTabFlow: StateFlow<Int>,
-    overlaySessionFlow: StateFlow<Int>,
+    overlayResetFlow: Flow<Unit>,
     onSelectTab: (Int) -> Unit,
     onOpenRecentsRequest: () -> Unit,
     onOpenEditRequest: () -> Unit = {},
@@ -172,7 +173,6 @@ fun AssistantOverlayScreen(
     val showTasksButton by repository.showTasksButton.collectAsState()
     val screenRecordingState by repository.screenRecordingState.collectAsState()
     val activeTab by activeTabFlow.collectAsState() // 0 = Mode, 1 = Settings
-    val overlaySession by overlaySessionFlow.collectAsState()
 
     var recordingElapsedSeconds by remember { mutableLongStateOf(0L) }
     LaunchedEffect(screenRecordingState.isRecording, screenRecordingState.startedElapsedRealtimeMs) {
@@ -192,9 +192,14 @@ fun AssistantOverlayScreen(
     }
 
     var activeDialog by remember { mutableStateOf(ActiveDialog.NONE) }
-    // The overlay view is kept warm between shows; reset transient dialog state on every open.
-    LaunchedEffect(overlaySession) {
-        activeDialog = ActiveDialog.NONE
+    // The overlay view is kept warm between shows; reset transient dialog state on every open
+    // without invalidating composition state at the root.
+    LaunchedEffect(overlayResetFlow) {
+        overlayResetFlow.collect {
+            if (activeDialog != ActiveDialog.NONE) {
+                activeDialog = ActiveDialog.NONE
+            }
+        }
     }
     val coroutineScope = rememberCoroutineScope()
     val pluginRegistry = remember(context) { PluginRegistry.getInstance(context) }
@@ -308,7 +313,7 @@ fun AssistantOverlayScreen(
                                     repository = repository,
                                     telemetryMonitor = telemetryMonitor,
                                     recordingElapsedText = recordingElapsedText,
-                                    showSession = overlaySession,
+                                    resetEvents = overlayResetFlow,
                                     onOpenDialog = { dialog -> activeDialog = dialog },
                                     onCaptureScreenshot = onCaptureScreenshotRequest,
                                     onStopScreenRecording = onStopScreenRecordingRequest,
@@ -1101,7 +1106,7 @@ private fun SystemSettingsTab(
     repository: SystemSettingsRepository,
     telemetryMonitor: TelemetryMonitor,
     recordingElapsedText: String,
-    showSession: Int,
+    resetEvents: Flow<Unit>,
     onOpenDialog: (ActiveDialog) -> Unit,
     onCaptureScreenshot: (Int) -> Unit,
     onStopScreenRecording: () -> Unit,
@@ -1163,14 +1168,16 @@ private fun SystemSettingsTab(
     }
 
     // When the cached overlay is reopened, restore the quick-toggle page to the configured start page.
-    LaunchedEffect(showSession) {
-        val targetPage = if (rememberLastQuickTogglePage) {
-            lastQuickTogglePage.coerceIn(0, (pageCount - 1).coerceAtLeast(0))
-        } else {
-            0
-        }
-        if (pagerState.currentPage != targetPage) {
-            pagerState.scrollToPage(targetPage)
+    LaunchedEffect(resetEvents) {
+        resetEvents.collect {
+            val targetPage = if (rememberLastQuickTogglePage) {
+                lastQuickTogglePage.coerceIn(0, (pageCount - 1).coerceAtLeast(0))
+            } else {
+                0
+            }
+            if (pagerState.currentPage != targetPage) {
+                pagerState.scrollToPage(targetPage)
+            }
         }
     }
 
